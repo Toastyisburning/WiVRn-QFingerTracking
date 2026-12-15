@@ -651,6 +651,20 @@ bool settings_tracking(const settings_context & ctx)
 	if (ctx.system.hand_tracking_supported())
 		feature_toggle("##hand", _C("setting name", "Hand tracking"), _("Track your hands for input when controllers are down."), feature::hand_tracking);
 
+	if (ctx.system.hand_tracking_supported() and ctx.instance.has_extension(XR_META_SIMULTANEOUS_HANDS_AND_CONTROLLERS_EXTENSION_NAME))
+	{
+		list.push_back({
+		        .id = "##hybrid",
+		        .label = "Hybrid hands",
+		        .description = "Use hand tracking for the fingers while holding controllers, with the controller sensors correcting them. Needs hand tracking.",
+		        .ui = ui_kind::toggle,
+		        .get_bool = [&config] { return config.hybrid_hands; },
+		        .set_bool = [&config](bool v) { config.hybrid_hands = v; config.save(); },
+		        .default_bool = default_config.hybrid_hands,
+		        .enabled = [&config] { return config.check_feature(feature::hand_tracking); },
+		});
+	}
+
 	if (application::get_eye_gaze_supported())
 		feature_toggle("##eye", _C("setting name", "Eye tracking"), _("Used by foveated encoding to focus quality where you look."), feature::eye_gaze);
 

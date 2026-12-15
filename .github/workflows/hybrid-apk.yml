@@ -1,0 +1,29 @@
+name: Hybrid hands APK
+on: workflow_dispatch
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        fetch-depth: 0
+    - name: Install dependencies
+      run: |
+        sudo apt-get update && sudo apt-get install -y glslang-tools spirv-tools librsvg2-bin gettext npm
+        wget https://github.com/KhronosGroup/KTX-Software/releases/download/v4.4.0/KTX-Software-4.4.0-Linux-x86_64.deb
+        sudo dpkg --install KTX-Software-4.4.0-Linux-x86_64.deb
+        sudo npm install --global @gltf-transform/cli@4.1.1
+    - name: Keep the same signing key between builds
+      uses: actions/cache@v4
+      with:
+        path: ~/.android/debug.keystore
+        key: hybrid-debug-keystore
+    - name: Build
+      run: |
+        chmod +x gradlew
+        ./gradlew -Psuffix=".hybrid" -Pwivrn_app_name="WiVRn Hybrid" -Pwivrn_compress_glb=ON assembleReleaseDebuggable
+    - uses: actions/upload-artifact@v7
+      with:
+        name: wivrn-hybrid-apk
+        path: build/outputs/apk/**/*.apk

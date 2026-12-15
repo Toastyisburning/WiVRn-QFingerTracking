@@ -189,6 +189,7 @@ android {
         releaseDebuggable {
             initWith release
             debuggable true
+            signingConfig = signingConfigs.debug
 
             // Uncomment to have debug symbols
 //             packagingOptions {

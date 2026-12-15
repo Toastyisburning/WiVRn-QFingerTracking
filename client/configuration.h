@@ -121,6 +121,8 @@ public:
 	float override_foveation_distance = 3;
 
 	bool high_power_mode = true;
+	// Hands and controllers at the same time, and controller sensors overriding fingers
+	bool hybrid_hands = true;
 	uint32_t fps_divider = 1;
 
 	bool usb_network = false;

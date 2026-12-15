@@ -24,10 +24,13 @@
 #include "xr/body_tracker.h"
 #include "xr/face_tracker.h"
 #include "xr/fb_body_tracker.h"
+#include "xr/finger_assist.h"
+#include "xr/hybrid_hands.h"
 #include "xr/to_string.h"
 #include <glm/gtc/quaternion.hpp>
 #include <magic_enum.hpp>
 #include <magic_enum_containers.hpp>
+#include <map>
 #include <ranges>
 #include <spdlog/spdlog.h>
 #include <thread>
@@ -184,13 +187,115 @@ public:
 	}
 };
 
+xr::finger_sensors read_finger_sensors(const std::string & hand)
+{
+	const std::string input = "/user/hand/" + hand + "/input/";
+	xr::finger_sensors res;
+
+	// Which paths exist depends on the interaction profile, inactive ones return nothing
+	auto read = [&](const char * path) -> std::optional<float> {
+		auto [action, type] = application::get_action(input + path);
+		if (not action)
+			return {};
+		if (type == XR_ACTION_TYPE_BOOLEAN_INPUT)
+		{
+			if (auto value = application::read_action_bool(action))
+				return value->second ? 1.f : 0.f;
+		}
+		else if (type == XR_ACTION_TYPE_FLOAT_INPUT)
+		{
+			if (auto value = application::read_action_float(action))
+				return value->second;
+		}
+		return {};
+	};
+	auto amount = [&](std::initializer_list<const char *> paths) {
+		float res = 0;
+		for (const char * path: paths)
+			res = std::max(res, read(path).value_or(0.f));
+		return res;
+	};
+	auto pressed = [&](std::initializer_list<const char *> paths) {
+		return amount(paths) > 0.5f;
+	};
+
+	const auto touch = read("trigger/touch");
+	if (not touch)
+		return res;
+
+	res.valid = true;
+	res.trigger_touch = *touch > 0.5f;
+	res.trigger_near = pressed({"trigger/proximity", "trigger/proximity_fb", "trigger/proximity_meta"});
+	for (const char * path: {"trigger_curl/value", "trigger/curl_fb", "trigger/curl_meta"})
+	{
+		if (auto curl = read(path))
+		{
+			res.has_curl = true;
+			res.curl = std::max(res.curl, *curl);
+		}
+	}
+	res.slide = amount({"trigger_slide/value", "trigger/slide_fb", "trigger/slide_meta"});
+	res.pull = amount({"trigger/value"});
+	res.grip = amount({"squeeze/value"});
+	res.thumbrest_force = amount({"thumbrest/force"});
+
+	if (pressed({"a/touch", "b/touch", "x/touch", "y/touch"}))
+		res.thumb = xr::thumb_surface::button;
+	else if (pressed({"thumbstick/touch"}))
+		res.thumb = xr::thumb_surface::thumbstick;
+	else if (pressed({"thumbrest/touch"}) or res.thumbrest_force > 0.01f)
+		res.thumb = xr::thumb_surface::thumbrest;
+	else if (pressed({"thumb_resting_surfaces/proximity", "thumb_fb/proximity_fb", "thumb_meta/proximity_meta"}))
+		res.thumb = xr::thumb_surface::hovering;
+
+	return res;
+}
+
+bool touch_family(interaction_profile profile)
+{
+	const auto name = magic_enum::enum_name(profile);
+	return name.starts_with("meta_touch") or name.starts_with("oculus_touch");
+}
+
+int hand_of(device_id device)
+{
+	switch (device)
+	{
+		case device_id::LEFT_GRIP:
+		case device_id::LEFT_AIM:
+		case device_id::LEFT_PALM:
+		case device_id::LEFT_PINCH_POSE:
+		case device_id::LEFT_POKE:
+			return 0;
+		case device_id::RIGHT_GRIP:
+		case device_id::RIGHT_AIM:
+		case device_id::RIGHT_PALM:
+		case device_id::RIGHT_PINCH_POSE:
+		case device_id::RIGHT_POKE:
+			return 1;
+		default:
+			return -1;
+	}
+}
+
+// What is kept about a hand whose controller the headset considers put down
+struct held_controller
+{
+	interaction_profile last_controller = interaction_profile::none;
+	bool stand_in = false;
+	std::map<device_id, XrPosef> relative_to_grip;
+};
+
 } // namespace
 
 static from_headset::hand_tracking locate_hands(
         xr::hand_tracker & tracker,
         XrSpace space,
         XrTime now,
-        XrTime time)
+        XrTime time,
+        XrSpace grip,
+        xr::wrist_anchor * anchor,
+        xr::finger_assist & fingers)
 {
 	using hand_id = from_headset::hand_tracking::hand_id;
 	auto located = tracker.locate(space, time);
@@ -208,6 +313,18 @@ static from_headset::hand_tracking locate_hands(
 
 	if (located.joints)
 	{
+		if (anchor and grip)
+		{
+			XrSpaceVelocity velocity{.type = XR_TYPE_SPACE_VELOCITY};
+			XrSpaceLocation location{.type = XR_TYPE_SPACE_LOCATION, .next = &velocity};
+			if (XR_SUCCEEDED(xrLocateSpace(grip, space, time, &location)))
+			{
+				anchor->apply(*located.joints, location, velocity, time);
+				const auto sensors = read_finger_sensors(tracker.hand() == XR_HAND_LEFT_EXT ? "left" : "right");
+				fingers.apply(*located.joints, sensors, anchor->holding(), time);
+			}
+		}
+
 		const auto & joints = *located.joints;
 		auto & poses = res.joints.emplace();
 		for (int i = 0; i < XR_HAND_JOINT_COUNT_EXT; i++)
@@ -346,6 +463,32 @@ void scenes::stream::tracking()
 	std::optional<xr::hand_tracker> left_hand;
 	std::optional<xr::hand_tracker> right_hand;
 
+	// Hybrid hands: keep controllers and camera hand tracking running together
+	PFN_xrResumeSimultaneousHandsAndControllersTrackingMETA resume_hybrid = nullptr;
+	PFN_xrPauseSimultaneousHandsAndControllersTrackingMETA pause_hybrid = nullptr;
+	bool hybrid_active = false;
+	xr::wrist_anchor left_anchor;
+	xr::wrist_anchor right_anchor;
+	xr::finger_assist left_fingers;
+	xr::finger_assist right_fingers;
+	std::array<held_controller, 2> held;
+	if (hand_tracking and instance.has_extension(XR_META_SIMULTANEOUS_HANDS_AND_CONTROLLERS_EXTENSION_NAME))
+	{
+		XrSystemSimultaneousHandsAndControllersPropertiesMETA hybrid_properties{
+		        .type = XR_TYPE_SYSTEM_SIMULTANEOUS_HANDS_AND_CONTROLLERS_PROPERTIES_META,
+		};
+		XrSystemProperties properties{
+		        .type = XR_TYPE_SYSTEM_PROPERTIES,
+		        .next = &hybrid_properties,
+		};
+		if (XR_SUCCEEDED(xrGetSystemProperties(instance, system, &properties)) and hybrid_properties.supportsSimultaneousHandsAndControllers)
+		{
+			resume_hybrid = instance.get_proc<PFN_xrResumeSimultaneousHandsAndControllersTrackingMETA>("xrResumeSimultaneousHandsAndControllersTrackingMETA");
+			pause_hybrid = instance.get_proc<PFN_xrPauseSimultaneousHandsAndControllersTrackingMETA>("xrPauseSimultaneousHandsAndControllersTrackingMETA");
+		}
+		spdlog::info("Hybrid hands: {}", resume_hybrid ? "supported" : "not supported by this headset");
+	}
+
 	const bool face_tracking = config.check_feature(feature::face_tracking);
 	xr::face_tracker face_tracker;
 
@@ -362,6 +505,140 @@ void scenes::stream::tracking()
 	XrDuration frame_duration{};
 	XrTime pattern_begin = instance.now();
 
+	// After a while without moving, the headset decides a controller is put down and reports a
+	// hand profile instead. The game must keep seeing the controller: the last controller profile
+	// is kept, and the poses come from the camera tracked wrist and the grip offset measured
+	// while the controller was held.
+	auto keep_controller_mode = [&] {
+		for (int h = 0; h < 2; ++h)
+		{
+			auto & state = held[h];
+			auto & tracker = h ? right_hand : left_hand;
+			auto & anchor = h ? right_anchor : left_anchor;
+			const auto grip_id = h ? device_id::RIGHT_GRIP : device_id::LEFT_GRIP;
+			const auto profile = interaction_profiles[h].load();
+
+			if (touch_family(profile))
+				state.last_controller = profile;
+
+			bool want = hybrid_active and tracker and anchor.has_offset() and touch_family(state.last_controller) and
+			            (profile == interaction_profile::ext_hand_interaction_ext or
+			             profile == interaction_profile::khr_simple_controller or
+			             profile == interaction_profile::none);
+
+			xr::hand_tracker::located_hand located;
+			if (want)
+			{
+				located = tracker->locate(height_offset_space, tracking.timestamp);
+				want = located.joints and
+				       (located.joints->at(XR_HAND_JOINT_WRIST_EXT).first.locationFlags & (XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT)) == (XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT);
+			}
+
+			if (want != state.stand_in)
+				spdlog::info("Hybrid hands: {} hand {} (profile {}, last controller {})",
+				             h ? "right" : "left",
+				             want ? "controller kept while the headset reports hands" : "back to the reported controller state",
+				             magic_enum::enum_name(profile),
+				             magic_enum::enum_name(state.last_controller));
+			state.stand_in = want;
+
+			if (want)
+			{
+				tracking.interaction_profiles[h] = state.last_controller;
+
+				const auto & [wrist, wrist_velocity] = located.joints->at(XR_HAND_JOINT_WRIST_EXT);
+				const XrPosef grip = anchor.grip_from_wrist(wrist.pose);
+				const bool has_velocity = wrist_velocity.velocityFlags & XR_SPACE_VELOCITY_LINEAR_VALID_BIT and wrist_velocity.velocityFlags & XR_SPACE_VELOCITY_ANGULAR_VALID_BIT;
+
+				for (auto & pose: tracking.device_poses)
+				{
+					if (hand_of(pose.device) != h)
+						continue;
+					if (pose.device == grip_id)
+						pose.pose = grip;
+					else if (auto it = state.relative_to_grip.find(pose.device); it != state.relative_to_grip.end())
+						pose.pose = xr::pose_from_relative(grip, it->second);
+					else
+						continue;
+
+					pose.flags = from_headset::pose_flags::orientation_valid | from_headset::pose_flags::position_valid |
+					             from_headset::pose_flags::orientation_tracked | from_headset::pose_flags::position_tracked;
+					pose.linear_velocity = {};
+					pose.angular_velocity = {};
+					if (has_velocity)
+					{
+						pose.linear_velocity = wrist_velocity.linearVelocity;
+						pose.angular_velocity = wrist_velocity.angularVelocity;
+						pose.flags |= from_headset::pose_flags::linear_velocity_valid | from_headset::pose_flags::angular_velocity_valid;
+					}
+				}
+			}
+			else if (hybrid_active and touch_family(profile))
+			{
+				// Controller in hand: remember where the other poses are relative to the grip
+				XrSpaceLocation grip_location{.type = XR_TYPE_SPACE_LOCATION};
+				const XrSpaceLocationFlags valid = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+				if (XR_SUCCEEDED(xrLocateSpace(spaces[grip_id], height_offset_space, tracking.timestamp, &grip_location)) and (grip_location.locationFlags & valid) == valid)
+				{
+					const uint8_t needed = from_headset::pose_flags::orientation_valid | from_headset::pose_flags::position_valid;
+					for (const auto & pose: tracking.device_poses)
+						if (hand_of(pose.device) == h and pose.device != grip_id and (pose.flags & needed) == needed)
+							state.relative_to_grip[pose.device] = xr::pose_relative_to(grip_location.pose, pose.pose);
+				}
+			}
+		}
+	};
+
+	bool hybrid_wanted = config.hybrid_hands;
+	auto update_hand_trackers = [&] {
+		if (not hand_tracking)
+			return;
+
+		// Requested every time, so it recovers if the runtime dropped it
+		if (resume_hybrid and hybrid_wanted)
+		{
+			XrSimultaneousHandsAndControllersTrackingResumeInfoMETA info{
+			        .type = XR_TYPE_SIMULTANEOUS_HANDS_AND_CONTROLLERS_TRACKING_RESUME_INFO_META,
+			};
+			XrResult res = resume_hybrid(session, &info);
+			if (XR_SUCCEEDED(res) != hybrid_active)
+				spdlog::info("Hybrid hands resume: {}", xr::to_string(res));
+			hybrid_active = XR_SUCCEEDED(res);
+		}
+		else if (hybrid_active)
+		{
+			XrSimultaneousHandsAndControllersTrackingPauseInfoMETA info{
+			        .type = XR_TYPE_SIMULTANEOUS_HANDS_AND_CONTROLLERS_TRACKING_PAUSE_INFO_META,
+			};
+			pause_hybrid(session, &info);
+			hybrid_active = false;
+		}
+
+		std::array data_sources = {
+		        XR_HAND_TRACKING_DATA_SOURCE_UNOBSTRUCTED_EXT,
+		        XR_HAND_TRACKING_DATA_SOURCE_CONTROLLER_EXT,
+		};
+		// Only camera tracked hands: poses the headset makes up from the controller look like
+		// Half-Life: Alyx hands in the game and replace its own finger poses
+		const auto wanted_sources = std::span(data_sources).first(1);
+
+		if (std::ranges::contains(pattern, device_id::LEFT_HAND, &to_headset::tracking_control::sample::device))
+		{
+			if (not left_hand)
+				left_hand = session.create_hand_tracker(XR_HAND_LEFT_EXT, wanted_sources);
+		}
+		else
+			left_hand.reset();
+
+		if (std::ranges::contains(pattern, device_id::RIGHT_HAND, &to_headset::tracking_control::sample::device))
+		{
+			if (not right_hand)
+				right_hand = session.create_hand_tracker(XR_HAND_RIGHT_EXT, wanted_sources);
+		}
+		else
+			right_hand.reset();
+	};
+
 	while (state_ != state::shutdown)
 	{
 		try
@@ -371,6 +648,15 @@ void scenes::stream::tracking()
 				applied_height_offset = offset;
 				height_offset_space = make_height_offset_space(applied_height_offset);
 				locate_spaces = locate_spaces_functor{instance, height_offset_space};
+			}
+
+			// The setting can be changed while streaming
+			if (config.hybrid_hands != hybrid_wanted)
+			{
+				hybrid_wanted = config.hybrid_hands;
+				left_hand.reset();
+				right_hand.reset();
+				update_hand_trackers();
 			}
 
 			if (pattern_position == pattern.size())
@@ -394,28 +680,7 @@ void scenes::stream::tracking()
 					if (not std::ranges::contains(pattern, device_id::HEAD, &to_headset::tracking_control::sample::device))
 						pattern.push_back({.device = device_id::HEAD});
 
-					if (hand_tracking)
-					{
-						std::array data_sources = {
-						        XR_HAND_TRACKING_DATA_SOURCE_UNOBSTRUCTED_EXT,
-						        XR_HAND_TRACKING_DATA_SOURCE_CONTROLLER_EXT,
-						};
-						if (std::ranges::contains(pattern, device_id::LEFT_HAND, &to_headset::tracking_control::sample::device))
-						{
-							if (not left_hand)
-								left_hand = session.create_hand_tracker(XR_HAND_LEFT_EXT, data_sources);
-						}
-						else
-							left_hand.reset();
-
-						if (std::ranges::contains(pattern, device_id::RIGHT_HAND, &to_headset::tracking_control::sample::device))
-						{
-							if (not right_hand)
-								right_hand = session.create_hand_tracker(XR_HAND_RIGHT_EXT, data_sources);
-						}
-						else
-							right_hand.reset();
-					}
+					update_hand_trackers();
 
 					if (face_tracking)
 					{
@@ -548,7 +813,7 @@ void scenes::stream::tracking()
 						case wivrn::device_id::LEFT_HAND:
 							if (left_hand)
 							{
-								auto hand = locate_hands(*left_hand, height_offset_space, t0, at_time);
+								auto hand = locate_hands(*left_hand, height_offset_space, t0, at_time, spaces[device_id::LEFT_GRIP], hybrid_active ? &left_anchor : nullptr, left_fingers);
 								if (not emulating_gamepad or hand.hand != from_headset::hand_tracking::hand_id::left_controller)
 									hands.emplace_back(std::move(hand));
 							}
@@ -556,7 +821,7 @@ void scenes::stream::tracking()
 						case wivrn::device_id::RIGHT_HAND:
 							if (right_hand)
 							{
-								auto hand = locate_hands(*right_hand, height_offset_space, t0, at_time);
+								auto hand = locate_hands(*right_hand, height_offset_space, t0, at_time, spaces[device_id::RIGHT_GRIP], hybrid_active ? &right_anchor : nullptr, right_fingers);
 								if (not emulating_gamepad or hand.hand != from_headset::hand_tracking::hand_id::right_controller)
 									hands.emplace_back(std::move(hand));
 							}
@@ -578,6 +843,7 @@ void scenes::stream::tracking()
 					}
 				}
 				locate_spaces.resolve(session, tracking.timestamp, tracking.device_poses);
+				keep_controller_mode();
 			}
 			catch (const std::system_error & e)
 			{
@@ -640,6 +906,14 @@ void scenes::stream::tracking()
 			spdlog::info("Exception in tracking thread, exiting: {}", e.what());
 			exit();
 		}
+	}
+
+	if (hybrid_active)
+	{
+		XrSimultaneousHandsAndControllersTrackingPauseInfoMETA info{
+		        .type = XR_TYPE_SIMULTANEOUS_HANDS_AND_CONTROLLERS_TRACKING_PAUSE_INFO_META,
+		};
+		pause_hybrid(session, &info);
 	}
 }
 
